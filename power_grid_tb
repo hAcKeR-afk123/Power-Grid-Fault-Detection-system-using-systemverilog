@@ -1,0 +1,479 @@
+`timescale 1ns / 1ps
+
+// =====================================================
+// POWER GRID FAULT DETECTION USING SYSTEMVERILOG
+// =====================================================
+
+
+// =====================================================
+// INTERFACE
+// =====================================================
+// The interface groups all DUT signals together.
+// It simplifies communication between DUT and testbench.
+
+interface grid_if(input bit clk);
+
+  logic [7:0] voltage;   // Voltage input
+  logic [7:0] current;   // Current input
+  logic [7:0] freq;      // Frequency input
+
+  logic valid;           // Indicates valid input
+
+  logic [1:0] fault;     // Fault output
+
+endinterface
+
+
+
+// =====================================================
+// PACKET CLASS
+// =====================================================
+// This class stores randomized input values.
+
+class grid_packet;
+
+  // Random variables
+  rand int voltage;
+  rand int current;
+  rand int freq;
+
+  // Constraint for voltage range
+  constraint voltage_c {
+    voltage inside {[180:260]};
+  }
+
+  // Constraint for current range
+  constraint current_c {
+    current inside {[0:100]};
+  }
+
+  // Constraint for frequency range
+  constraint freq_c {
+    freq inside {[48:52]};
+  }
+
+  // Display generated values
+  function void display();
+
+    $display("[GEN] V=%0d I=%0d F=%0d",
+              voltage,
+              current,
+              freq);
+
+  endfunction
+
+endclass
+
+
+
+// =====================================================
+// MONITOR DATA CLASS
+// =====================================================
+// Stores monitored DUT data.
+
+class mon_data;
+
+  int voltage;
+  int current;
+  int freq;
+
+  int fault;
+
+endclass
+
+
+
+// =====================================================
+// GENERATOR
+// =====================================================
+// Generates randomized packets and sends them
+// to the driver through mailbox.
+
+class generator;
+
+  // Mailbox for generator-to-driver communication
+  mailbox gen2drv;
+
+  // Constructor
+  function new(mailbox m);
+
+    gen2drv = m;
+
+  endfunction
+
+  // Main generator task
+  task run();
+
+    grid_packet p;
+
+    // Generate 10 packets
+    repeat (10) begin
+
+      // Create packet object
+      p = new();
+
+      // Randomize packet values
+      void'(p.randomize());
+
+      // Display generated values
+      p.display();
+
+      // Send packet to driver
+      gen2drv.put(p);
+
+      // Small delay
+      #10;
+
+    end
+
+  endtask
+
+endclass
+
+
+
+// =====================================================
+// DRIVER
+// =====================================================
+// Applies generated inputs to DUT.
+
+class driver;
+
+  // Virtual interface handle
+  virtual grid_if vif;
+
+  // Mailbox handle
+  mailbox gen2drv;
+
+  // Constructor
+  function new(virtual grid_if vif,
+               mailbox m);
+
+    this.vif = vif;
+
+    gen2drv = m;
+
+  endfunction
+
+  // Main driver task
+  task run();
+
+    grid_packet p;
+
+    forever begin
+
+      // Receive packet from generator
+      gen2drv.get(p);
+
+      // Wait for positive edge of clock
+      @(posedge vif.clk);
+
+      // Apply inputs to DUT
+      vif.voltage <= p.voltage;
+
+      vif.current <= p.current;
+
+      vif.freq <= p.freq;
+
+      // Assert valid signal
+      vif.valid <= 1;
+
+      // Wait one clock cycle
+      @(posedge vif.clk);
+
+      // De-assert valid signal
+      vif.valid <= 0;
+
+    end
+
+  endtask
+
+endclass
+
+
+
+// =====================================================
+// MONITOR
+// =====================================================
+// Captures DUT input/output activity and
+// sends it to scoreboard.
+
+class monitor;
+
+  // Virtual interface
+  virtual grid_if vif;
+
+  // Mailbox for monitor-to-scoreboard communication
+  mailbox mon2chk;
+
+  // Constructor
+  function new(virtual grid_if vif,
+               mailbox m);
+
+    this.vif = vif;
+
+    mon2chk = m;
+
+  endfunction
+
+  // Main monitor task
+  task run();
+
+    mon_data d;
+
+    forever begin
+
+      // Wait for clock edge
+      @(posedge vif.clk);
+
+      // Check valid signal
+      if (vif.valid) begin
+
+        // Create monitor data object
+        d = new();
+
+        // Capture DUT inputs
+        d.voltage = vif.voltage;
+
+        d.current = vif.current;
+
+        d.freq = vif.freq;
+
+        // Wait one more cycle
+        // for DUT output update
+        @(posedge vif.clk);
+
+        // Capture DUT fault output
+        d.fault = vif.fault;
+
+        // Send captured data to scoreboard
+        mon2chk.put(d);
+
+      end
+
+    end
+
+  endtask
+
+endclass
+
+
+
+// =====================================================
+// SCOREBOARD
+// =====================================================
+// Verifies DUT output by comparing expected
+// and actual fault values.
+
+class scoreboard;
+
+  // Mailbox handle
+  mailbox mon2chk;
+
+  // Constructor
+  function new(mailbox m);
+
+    mon2chk = m;
+
+  endfunction
+
+  // Main scoreboard task
+  task run();
+
+    mon_data d;
+
+    int expected;
+
+    string fault_name;
+
+    forever begin
+
+      // Receive monitored data
+      mon2chk.get(d);
+
+      // =================================================
+      // Expected fault calculation
+      // =================================================
+
+      // Critical fault condition
+      if (d.current > 90 &&
+          d.voltage < 200)
+
+        expected = 2;
+
+      // Overload condition
+      else if (d.current > 80)
+
+        expected = 1;
+
+      // Undervoltage condition
+      else if (d.voltage < 200)
+
+        expected = 3;
+
+      // Normal condition
+      else
+
+        expected = 0;
+
+
+      // =================================================
+      // Convert fault code to string
+      // =================================================
+
+      case(d.fault)
+
+        0:
+          fault_name = "NORMAL";
+
+        1:
+          fault_name = "OVERLOAD";
+
+        2:
+          fault_name = "CRITICAL";
+
+        3:
+          fault_name = "UNDERVOLTAGE";
+
+        default:
+          fault_name = "UNKNOWN";
+
+      endcase
+
+
+      // =================================================
+      // Compare expected vs actual result
+      // =================================================
+
+      if (expected != d.fault)
+
+        $display("[ERROR] V=%0d I=%0d | Expected Fault=%0d, Got=%0d",
+                  d.voltage,
+                  d.current,
+                  expected,
+                  d.fault);
+
+      else
+
+        $display("[PASS] V=%0d I=%0d -> %s",
+                  d.voltage,
+                  d.current,
+                  fault_name);
+
+    end
+
+  endtask
+
+endclass
+
+
+
+// =====================================================
+// DUT (DESIGN UNDER TEST)
+// =====================================================
+// Implements fault detection logic.
+
+module grid_dut(grid_if vif);
+
+  always_ff @(posedge vif.clk) begin
+
+    // Execute only when valid input is high
+    if (vif.valid) begin
+
+      // Critical fault:
+      // High current + low voltage
+      if (vif.current > 90 &&
+          vif.voltage < 200)
+
+        vif.fault <= 2;
+
+      // Overload fault:
+      // Current exceeds threshold
+      else if (vif.current > 80)
+
+        vif.fault <= 1;
+
+      // Undervoltage fault:
+      // Voltage below threshold
+      else if (vif.voltage < 200)
+
+        vif.fault <= 3;
+
+      // Normal condition
+      else
+
+        vif.fault <= 0;
+
+    end
+
+  end
+
+endmodule
+
+
+
+// =====================================================
+// TESTBENCH
+// =====================================================
+// Top-level environment that connects all components.
+
+module tb;
+
+  // Clock signal
+  bit clk = 0;
+
+  // Clock generation
+  // Clock period = 10 ns
+  always #5 clk = ~clk;
+
+  // Interface instance
+  grid_if vif(clk);
+
+  // DUT instance
+  grid_dut dut(vif);
+
+  // Mailboxes
+  mailbox gen2drv = new();
+
+  mailbox mon2chk = new();
+
+  // Object handles
+  generator g;
+
+  driver d;
+
+  monitor m;
+
+  scoreboard s;
+
+  // Test sequence
+  initial begin
+
+    // Create component objects
+    g = new(gen2drv);
+
+    d = new(vif, gen2drv);
+
+    m = new(vif, mon2chk);
+
+    s = new(mon2chk);
+
+    // Run all components in parallel
+    fork
+
+      g.run();
+
+      d.run();
+
+      m.run();
+
+      s.run();
+
+    join_none
+
+    // End simulation after 250 ns
+    #250 $finish;
+
+  end
+
+endmodule
